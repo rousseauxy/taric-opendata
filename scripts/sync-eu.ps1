@@ -1,7 +1,7 @@
 ﻿# Downloads EU TARIC data from two sources:
 #   Monthly XLSX extractions from CIRCABC (European Commission DG TAXUD).
 #     Source: https://circabc.europa.eu/ui/group/0e5f18c2-4b2f-42e9-aed4-dfe50ae1263b/library/64db9d0f-e7c9-4084-afe9-f47e70e53c10
-#     Access: Alfresco guest authentication (public content, no login required).
+#     Access: Alfresco guest access via ?guest=true (public content, no login required).
 #   Daily delta (update) ZIPs from the EC DDS2 TARIC portal.
 #     Source: https://ec.europa.eu/taxation_customs/dds2/taric/daily_publications.jsp?Lang=en
 #     Rolling ~6-week window; already-downloaded files are skipped.
@@ -22,7 +22,9 @@ New-Item -ItemType Directory -Force -Path $OutputFolder | Out-Null
 $TaricDataFolderId = "64db9d0f-e7c9-4084-afe9-f47e70e53c10"
 $BaseUrl = "https://circabc.europa.eu/service/api/node/workspace/SpacesStore"
 $UA      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-$Headers = @{ Authorization = "Basic $([Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes('guest:')))" }
+# CIRCABC answers 401 to Basic `guest:` since 2026-12-10; the guest=true query parameter is what
+# its own public links use now.
+$Guest   = "guest=true"
 
 # Both publishers stall occasionally, and a stall used to fail the whole run: on 2026-08-08 the
 # listing fetch below hit its 30-second timeout, the job went red, and the CIRCABC work it had
@@ -37,7 +39,7 @@ $Headers = @{ Authorization = "Basic $([Convert]::ToBase64String([Text.Encoding]
 # partial release.
 function Get-Children($nodeId) {
     $r = Invoke-WithRetry -What "CIRCABC children" -Action {
-        Invoke-WebRequest -Uri "$BaseUrl/$nodeId/children" -UserAgent $UA -UseBasicParsing -Headers $Headers -TimeoutSec 30
+        Invoke-WebRequest -Uri "$BaseUrl/$nodeId/children?$Guest" -UserAgent $UA -UseBasicParsing -TimeoutSec 30
     }
     ([xml]$r.Content).feed.entry | ForEach-Object {
         $cmis = ($_.link | Where-Object { $_.rel -eq 'self' }).href
@@ -135,7 +137,7 @@ if ($missingFromZip.Count -eq 0) {
         Write-Host "  $($f.Title)..." -NoNewline
         Invoke-WithRetry -What $f.Title -Action {
             if (Test-Path $outPath) { Remove-Item $outPath -Force }
-            Invoke-WebRequest -Uri "$BaseUrl/$($f.NodeId)/content" -UserAgent $UA -UseBasicParsing -Headers $Headers `
+            Invoke-WebRequest -Uri "$BaseUrl/$($f.NodeId)/content?$Guest" -UserAgent $UA -UseBasicParsing `
                 -OutFile $outPath -TimeoutSec 120
         }
         Write-Host " $([math]::Round((Get-Item $outPath).Length / 1KB, 0)) KB"
@@ -213,7 +215,7 @@ foreach ($item in (Get-Children '3fdd730a-0988-4b75-bab5-5f416022452c') |
     Write-Host "  Downloading: $($item.Title)..."
     Invoke-WithRetry -What $safeName -Action {
         if (Test-Path $outPath) { Remove-Item $outPath -Force }
-        Invoke-WebRequest -Uri "$BaseUrl/$($item.NodeId)/content" -UserAgent $UA -UseBasicParsing -Headers $Headers -OutFile $outPath -TimeoutSec 60
+        Invoke-WebRequest -Uri "$BaseUrl/$($item.NodeId)/content?$Guest" -UserAgent $UA -UseBasicParsing -OutFile $outPath -TimeoutSec 60
     }
     $downloaded += $safeName; $refCount++
     Write-Host "    -> $([math]::Round((Get-Item $outPath).Length / 1KB, 0)) KB"
@@ -233,7 +235,7 @@ foreach ($folder in (Get-Children '3de7201f-51e1-4379-8f45-6cce273e97f0') |
         Write-Host "    Downloading: $($item.Title)..."
         Invoke-WithRetry -What $safeName -Action {
             if (Test-Path $outPath) { Remove-Item $outPath -Force }
-            Invoke-WebRequest -Uri "$BaseUrl/$($item.NodeId)/content" -UserAgent $UA -UseBasicParsing -Headers $Headers -OutFile $outPath -TimeoutSec 60
+            Invoke-WebRequest -Uri "$BaseUrl/$($item.NodeId)/content?$Guest" -UserAgent $UA -UseBasicParsing -OutFile $outPath -TimeoutSec 60
         }
         $downloaded += $safeName; $refCount++
         Write-Host "      -> $([math]::Round((Get-Item $outPath).Length / 1KB, 0)) KB"
