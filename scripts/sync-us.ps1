@@ -18,7 +18,11 @@ $OutputFolder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFro
 New-Item -ItemType Directory -Force -Path $OutputFolder | Out-Null
 
 $BaseUrl = "https://hts.usitc.gov/reststop"
-$UA      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+# Akamai in front of hts.usitc.gov refuses a browser-looking user agent from a client that is
+# not a browser (HTTP 403 "Access Denied", from GitHub runners since 2026-12-13, and from OCI),
+# and also wget, PowerShell's own and custom ones; curl's is let through. Measured from OCI on
+# 2026-12-16: curl/8.5.0 and python-requests 200, the old truncated Mozilla string 403.
+$UA      = "curl/8.5.0"
 
 # ─── Check current revision ───────────────────────────────────────────────────
 
