@@ -38,8 +38,9 @@ jobs:
           echo "assets=$assets" >> "$GITHUB_OUTPUT"
           echo "Existing assets: $assets"
 
-      # The monthly zip is rebuilt when CIRCABC has published files it does not contain — the
-      # month's folder fills up over the first couple of weeks. Comparing needs the current
+      # The monthly zip is rebuilt when CIRCABC has files it does not contain, or has them with
+      # another size: the month's folder fills up over the first couple of weeks, and files are
+      # replaced under the same name. Comparing needs the current
       # copy, so fetch it; sync-eu.ps1 deletes it again if there is nothing new, which is what
       # keeps the publish step from re-uploading identical bytes.
       - name: Fetch the release's current monthly ZIP (for content comparison)
