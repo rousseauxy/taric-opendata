@@ -18,6 +18,18 @@
 
 Set-StrictMode -Version Latest
 
+function Get-RetryAfterSeconds($ErrorRecord) {
+    # The seconds a 429 asks to wait, or 0 when the error is not a 429 or names no wait. Read from
+    # the Retry-After header, else from the body, which is where CIRCABC was seen to say it.
+    $response = $ErrorRecord.Exception.PSObject.Properties['Response']
+    if (-not $response -or -not $response.Value -or [int]$response.Value.StatusCode -ne 429) { return 0 }
+    $after = $response.Value.Headers.RetryAfter
+    if ($after -and $after.Delta) { return $after.Delta.TotalSeconds }
+    if ($after -and $after.Date)  { return ($after.Date - [DateTimeOffset]::UtcNow).TotalSeconds }
+    if ("$($ErrorRecord.ErrorDetails)" -match 'retry\s+in\s+(\d+)\s+seconds') { return [double]$Matches[1] }
+    return 0
+}
+
 <#
 .SYNOPSIS
     Runs a scriptblock, retrying with exponential backoff, and throws on the final attempt.
@@ -26,6 +38,10 @@ Set-StrictMode -Version Latest
     Four attempts with 2, 4 and 8 second waits. It rethrows rather than returning a failure: a
     publisher that is genuinely down has to fail the job loudly rather than let it publish a
     partial release.
+
+    A 429 that names a wait longer than all remaining waits together is thrown at once: no attempt
+    left can succeed, and each one is another request to a publisher that asked for fewer. CIRCABC
+    answered "retry in 1641 seconds" on 2026-12-26.
 
 .PARAMETER NoRetryStatus
     HTTP status codes to give up on immediately instead of retrying, because they are an answer
@@ -53,6 +69,11 @@ function Invoke-WithRetry {
                 }
             }
             if ($try -eq $Attempts) { throw }
+            $asked = Get-RetryAfterSeconds $_
+            if ($asked -gt [math]::Pow(2, $Attempts) - [math]::Pow(2, $try)) {
+                Write-Host "  $What not retried: the publisher asks to wait $([math]::Round($asked)) seconds"
+                throw
+            }
             Write-Host "  $What retry $try after: $($_.Exception.Message)"
             Start-Sleep -Seconds ([math]::Pow(2, $try))
         }

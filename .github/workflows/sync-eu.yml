@@ -40,9 +40,8 @@ jobs:
 
       # The monthly zip is rebuilt when CIRCABC has files it does not contain, or has them with
       # another size: the month's folder fills up over the first couple of weeks, and files are
-      # replaced under the same name. Comparing needs the current
-      # copy, so fetch it; sync-eu.ps1 deletes it again if there is nothing new, which is what
-      # keeps the publish step from re-uploading identical bytes.
+      # replaced under the same name. Comparing needs the current copy, so fetch
+      # it, into a folder of its own: the publish step takes everything in downloads/eu.
       - name: Fetch the release's current monthly ZIP (for content comparison)
         id: existingzip
         env:
@@ -50,16 +49,19 @@ jobs:
         run: |
           TAG="${{ steps.existing.outputs.tag }}"
           NAME="eu-taric-$(date -u +%Y-%m).zip"
-          mkdir -p downloads/eu
-          if gh release download "$TAG" -p "$NAME" -D downloads/eu 2>/dev/null; then
-            echo "path=downloads/eu/$NAME" >> "$GITHUB_OUTPUT"
+          mkdir -p downloads/eu-current
+          if gh release download "$TAG" -p "$NAME" -D downloads/eu-current 2>/dev/null; then
+            echo "path=downloads/eu-current/$NAME" >> "$GITHUB_OUTPUT"
             echo "Fetched $NAME for comparison"
           else
             echo "path=" >> "$GITHUB_OUTPUT"
             echo "No existing $NAME in the release"
           fi
 
-      - name: Download from CIRCABC and daily portal
+      # The timeout is below the job's: a step that times out has failed and the next step still
+      # runs, a job that times out is cancelled. A normal run takes one to three minutes.
+      - name: Download from the daily portal and CIRCABC
+        timeout-minutes: 20
         shell: pwsh
         run: |
           $force = '${{ github.event.inputs.force }}' -eq 'true'
@@ -72,22 +74,33 @@ jobs:
           if ($force) { $params['Force'] = $true; $params['SkipFiles'] = @() }
           scripts/sync-eu.ps1 @params
 
+      # Also after a failed download: the daily deltas are downloaded first, and a CIRCABC outage
+      # must not hold them back. The job stays red. Only whole files carry the .zip name.
       - name: Publish to release
-        if: hashFiles('downloads/eu/*.zip') != ''
+        if: ${{ !cancelled() && hashFiles('downloads/eu/*.zip') != '' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ steps.existing.outputs.tag }}"
+          PREVIOUS="eu-$(date -u -d "${TAG#eu-}-01 -1 month" +%Y-%m)"
           TITLE="EU TARIC $(date -u +%Y-%m)"
           NOTES="Auto-synced from [CIRCABC (DG TAXUD)](https://circabc.europa.eu/ui/group/0e5f18c2-4b2f-42e9-aed4-dfe50ae1263b/library/64db9d0f-e7c9-4084-afe9-f47e70e53c10) and the [EC DDS2 daily portal](https://ec.europa.eu/taxation_customs/dds2/taric/daily_publications.jsp?Lang=en).
 
           Monthly XLSX extractions (nomenclature, duties, measures, geographical areas, exchange rates, legal basis) plus daily delta ZIPs."
+          publish() {
+            scripts/publish-assets.sh --manifest --title "$TITLE" --notes "$NOTES" \
+              --full-pattern '^eu-taric-[0-9]{4}-[0-9]{2}\.zip$' "$@"
+          }
           # The monthly extraction is replaced in place as the Commission fills it; a daily archive
-          # is published once.
+          # is published once. The monthly call runs without a file as well: it gives a new month
+          # last month's extraction while CIRCABC is down, before the first delta is added, because
+          # a consumer cannot import deltas alone. A refused monthly file does not stop the deltas.
           monthly=$(find downloads/eu -maxdepth 1 -type f -name 'eu-taric-*.zip' | sort)
           daily=$(find downloads/eu -maxdepth 1 -type f -name '*.zip' ! -name 'eu-taric-*.zip' | sort)
-          [ -z "$monthly" ] || scripts/publish-assets.sh --manifest --replace --title "$TITLE" --notes "$NOTES" "$TAG" $monthly
-          [ -z "$daily" ] || scripts/publish-assets.sh --manifest --title "$TITLE" --notes "$NOTES" "$TAG" $daily
+          rc=0
+          publish --replace --carry-full-from "$PREVIOUS" "$TAG" $monthly || rc=1
+          [ -z "$daily" ] || publish "$TAG" $daily || rc=1
+          exit $rc
 
       # Last, and only when something above failed: an issue on this repository, so the failure
       # reaches a person. See scripts/report-failure.sh.

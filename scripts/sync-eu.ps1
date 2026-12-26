@@ -92,6 +92,49 @@ function Save-CircabcFile($file, [string]$outPath, [int]$timeoutSec) {
     }
 }
 
+# ─── Daily delta updates ─────────────────────────────────────────────────────
+#
+# First, because they come from another host than the monthly files and are listed for about six
+# weeks only. In December 2026 CIRCABC refused 14 runs, and each stopped before it reached the
+# deltas. The workflow publishes what is here even when the monthly part below throws.
+
+$DailyBase = "https://ec.europa.eu/taxation_customs/dds2/taric"
+Write-Host "Syncing TARIC daily delta updates..."
+$dailyHtml = (Invoke-WithRetry -What "daily listing" -Action {
+    Invoke-WebRequest -Uri "$DailyBase/daily_publications.jsp?Lang=en" -UseBasicParsing -UserAgent $UA -TimeoutSec 30
+}).Content
+
+$dailyEntries = [System.Text.RegularExpressions.Regex]::Matches(
+    $dailyHtml,
+    'publicationDate=(\d{4}-\d{2}-\d{2} \d{2}:\d{2})&(?:amp;)?message=extract'
+) | ForEach-Object {
+    $pubDate = $_.Groups[1].Value
+    $time    = ($pubDate -split ' ')[1] -replace ':', ''
+    $day     = ($pubDate -split ' ')[0] -replace '-', ''
+    $zipName = "TARIC_${day}_${time}.zip"
+    $dlUrl   = "$DailyBase/taric_management.jsp?publicationDate=$([uri]::EscapeDataString($pubDate))&message=extract"
+    [PSCustomObject]@{ ZipName = $zipName; Url = $dlUrl; PubDate = $pubDate }
+}
+
+Write-Host "Found $($dailyEntries.Count) daily update(s) listed"
+$dlCount = 0; $skipCount = 0
+foreach ($e in $dailyEntries) {
+    $outPath = Join-Path $OutputFolder $e.ZipName
+    if (-not $Force -and ($SkipFiles -contains $e.ZipName -or (Test-Path $outPath))) { $skipCount++; continue }
+    Write-Host "  $($e.ZipName)  ($($e.PubDate))..." -NoNewline
+    # A stalled delta leaves a truncated file behind. It only gets its .zip name once it is whole:
+    # the publish step uploads every .zip, also after a failure, and a rerun skips those it finds.
+    Invoke-WithRetry -What $e.ZipName -Action {
+        Invoke-WebRequest -Uri $e.Url -UserAgent $UA -UseBasicParsing -OutFile "$outPath.tmp" -TimeoutSec 60
+    }
+    Move-Item "$outPath.tmp" $outPath -Force
+    Write-Host " $([math]::Round((Get-Item $outPath).Length / 1KB, 0)) KB"
+    $dlCount++
+}
+if ($skipCount -gt 0) { Write-Host "Skipped (already present): $skipCount" }
+Write-Host "Daily deltas downloaded: $dlCount"
+Write-Host ""
+
 # ─── Find the newest month that holds spreadsheets ───────────────────────────
 #
 # CIRCABC creates a month's folder before it fills it: `2027/01 - January` was there, empty, on
@@ -179,8 +222,6 @@ if (-not $Force -and -not $haveCopy -and $SkipFiles -contains $monthlyZipName) {
 
 if ($toCapture.Count -eq 0) {
     Write-Host "$monthlyZipName is already complete against CIRCABC — skipping download."
-    # Drop the comparison copy so the publish step has nothing to re-upload.
-    if ($ExistingZip -and (Test-Path $ExistingZip)) { Remove-Item $ExistingZip -Force }
 } else {
     Write-Host "Rebuilding $monthlyZipName — new or changed since last capture: $($toCapture -join ', ')"
 
@@ -208,42 +249,3 @@ if ($toCapture.Count -eq 0) {
     Write-Host ""
     Write-Host "Downloaded: $count file(s) → $monthlyZipName ($([math]::Round((Get-Item $zipPath).Length / 1MB, 1)) MB)"
 }
-
-# ─── Daily delta updates ─────────────────────────────────────────────────────
-
-$DailyBase = "https://ec.europa.eu/taxation_customs/dds2/taric"
-Write-Host ""
-Write-Host "Syncing TARIC daily delta updates..."
-$dailyHtml = (Invoke-WithRetry -What "daily listing" -Action {
-    Invoke-WebRequest -Uri "$DailyBase/daily_publications.jsp?Lang=en" -UseBasicParsing -UserAgent $UA -TimeoutSec 30
-}).Content
-
-$dailyEntries = [System.Text.RegularExpressions.Regex]::Matches(
-    $dailyHtml,
-    'publicationDate=(\d{4}-\d{2}-\d{2} \d{2}:\d{2})&(?:amp;)?message=extract'
-) | ForEach-Object {
-    $pubDate = $_.Groups[1].Value
-    $time    = ($pubDate -split ' ')[1] -replace ':', ''
-    $day     = ($pubDate -split ' ')[0] -replace '-', ''
-    $zipName = "TARIC_${day}_${time}.zip"
-    $dlUrl   = "$DailyBase/taric_management.jsp?publicationDate=$([uri]::EscapeDataString($pubDate))&message=extract"
-    [PSCustomObject]@{ ZipName = $zipName; Url = $dlUrl; PubDate = $pubDate }
-}
-
-Write-Host "Found $($dailyEntries.Count) daily update(s) listed"
-$dlCount = 0; $skipCount = 0
-foreach ($e in $dailyEntries) {
-    $outPath = Join-Path $OutputFolder $e.ZipName
-    if (-not $Force -and ($SkipFiles -contains $e.ZipName -or (Test-Path $outPath))) { $skipCount++; continue }
-    Write-Host "  $($e.ZipName)  ($($e.PubDate))..." -NoNewline
-    # A stalled delta leaves a truncated .zip behind, and the next run would skip it as "already
-    # present" — so the partial file goes before the retry, not after.
-    Invoke-WithRetry -What $e.ZipName -Action {
-        if (Test-Path $outPath) { Remove-Item $outPath -Force }
-        Invoke-WebRequest -Uri $e.Url -UserAgent $UA -UseBasicParsing -OutFile $outPath -TimeoutSec 60
-    }
-    Write-Host " $([math]::Round((Get-Item $outPath).Length / 1KB, 0)) KB"
-    $dlCount++
-}
-if ($skipCount -gt 0) { Write-Host "Skipped (already present): $skipCount" }
-Write-Host "Daily deltas downloaded: $dlCount"
