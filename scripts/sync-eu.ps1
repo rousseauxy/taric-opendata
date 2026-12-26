@@ -92,29 +92,38 @@ function Save-CircabcFile($file, [string]$outPath, [int]$timeoutSec) {
     }
 }
 
-# ─── Navigate to latest year / month ─────────────────────────────────────────
+# ─── Find the newest month that holds spreadsheets ───────────────────────────
+#
+# CIRCABC creates a month's folder before it fills it: `2027/01 - January` was there, empty, on
+# 2026-12-26. An empty folder counts as "not published yet", exactly like a missing one, and the
+# newest earlier month is used, across the year boundary if needed. Later months are left out.
 
-$yearStr  = (Get-Date).Year.ToString()
-$monthNum = (Get-Date -Format 'MM')
+$thisMonth   = Get-Date -Format 'yyyy-MM'
+$monthFolder = $null
+$files       = @()
 
-$yearFolder = Get-Children $TaricDataFolderId | Where-Object { $_.Title -eq $yearStr } | Select-Object -First 1
-if (-not $yearFolder) {
-    $yearFolder = Get-Children $TaricDataFolderId |
-        Where-Object { $_.Title -match '^\d{4}$' -and $_.IsFolder } |
-        Sort-Object Title -Descending | Select-Object -First 1
-    Write-Host "Year $yearStr not in CIRCABC yet — using $($yearFolder.Title)"
-    $yearStr = $yearFolder.Title
+$yearFolders = @(Get-Children $TaricDataFolderId |
+    Where-Object { $_.IsFolder -and $_.Title -match '^\d{4}$' -and $_.Title -le $thisMonth.Substring(0, 4) } |
+    Sort-Object Title -Descending)
+:search foreach ($yearFolder in $yearFolders) {
+    $monthFolders = @(Get-Children $yearFolder.NodeId |
+        Where-Object { $_.IsFolder -and $_.Title -match '^\d{2} ' -and
+                       "$($yearFolder.Title)-$($_.Title.Substring(0, 2))" -le $thisMonth } |
+        Sort-Object Title -Descending)
+    foreach ($candidate in $monthFolders) {
+        $files = @(Get-Children $candidate.NodeId | Where-Object { $_.IsSpreadsheet })
+        if ($files.Count -gt 0) {
+            $monthFolder = $candidate
+            $zipMonth    = "$($yearFolder.Title)-$($candidate.Title.Substring(0, 2))"   # "2026-06" from "06 - June"
+            break search
+        }
+        Write-Host "No XLSX files in $($yearFolder.Title)/$($candidate.Title) yet"
+    }
 }
+# No month at all means CIRCABC changed its layout, not that nothing was published.
+if (-not $monthFolder) { throw "CIRCABC lists no month with spreadsheets up to $thisMonth" }
+if ($zipMonth -ne $thisMonth) { Write-Host "Month $thisMonth not in CIRCABC yet — using $zipMonth" }
 
-$months     = Get-Children $yearFolder.NodeId
-$monthFolder = $months | Where-Object { $_.Title -match "^$monthNum " } | Select-Object -First 1
-if (-not $monthFolder) {
-    $monthFolder = $months | Where-Object { $_.IsFolder } | Sort-Object Title -Descending | Select-Object -First 1
-    Write-Host "Month $monthNum not in CIRCABC yet — using $($monthFolder.Title)"
-}
-
-$monthNum = $monthFolder.Title.Substring(0, 2)   # "06" from "06 - June"
-$zipMonth = "$yearStr-$monthNum"                  # "2026-06"
 $monthlyZipName = "eu-taric-$zipMonth.zip"
 Write-Host "Syncing CIRCABC TARIC data: $zipMonth ($($monthFolder.Title))"
 
@@ -130,43 +139,50 @@ Write-Host "Syncing CIRCABC TARIC data: $zipMonth ($($monthFolder.Title))"
 # zip could never gain it. July looked fine purely by luck: it was first captured on 1 August,
 # by which point the month was finished.
 #
+# Files are also replaced under the same name: on 2026-12-04 CIRCABC replaced 17 of December's 18,
+# and a comparison by name alone kept the zip of 1 December.
+#
 # The condition is now content: re-list the folder every run (one cheap API call) and rebuild
-# only when CIRCABC holds a file the existing zip does not. The publish step clobbers, and
-# TaricHive re-imports on its own because the asset digest changes.
+# only when CIRCABC holds a file the existing zip does not, or holds it with another size. A
+# replacement of exactly the same size goes unnoticed. The publish step clobbers, and TaricHive
+# re-imports on its own because the asset digest changes.
 
-$files = @(Get-Children $monthFolder.NodeId | Where-Object { $_.IsSpreadsheet })
-if (-not $files) { Write-Host "No XLSX files found in $($monthFolder.Title)"; exit 0 }
 Write-Host "CIRCABC holds $($files.Count) XLSX file(s) for $($monthFolder.Title)"
 
-# ExistingZip is the release's current copy, downloaded by the workflow when there is one.
-$missingFromZip = $files | Select-Object -ExpandProperty Title
-if (-not $Force -and $ExistingZip -and (Test-Path $ExistingZip)) {
+# ExistingZip is the release's copy of the current month, downloaded by the workflow when there is
+# one. After a fallback to an earlier month it is another month's zip and says nothing about this one.
+$haveCopy = $ExistingZip -and (Test-Path $ExistingZip) -and (Split-Path $ExistingZip -Leaf) -eq $monthlyZipName
+
+$toCapture = @($files | ForEach-Object { $_.Title })
+if (-not $Force -and $haveCopy) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zipReader = [System.IO.Compression.ZipFile]::OpenRead($ExistingZip)
-    try   { $have = @($zipReader.Entries | Select-Object -ExpandProperty Name) }
+    $have = @{}
+    $zipReader = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $ExistingZip).ProviderPath)
+    try   { foreach ($entry in $zipReader.Entries) { $have[$entry.Name] = $entry.Length } }
     finally { $zipReader.Dispose() }
-    $missingFromZip = @($files | Where-Object { $have -notcontains ($_.Title -replace '[<>:"/\\|?*]', '_') } |
-                        Select-Object -ExpandProperty Title)
-    Write-Host "Existing $monthlyZipName has $($have.Count) file(s); CIRCABC has $($missingFromZip.Count) more"
+    $toCapture = @(foreach ($f in $files) {
+        $safeName = $f.Title -replace '[<>:"/\\|?*]', '_'
+        if (-not $have.ContainsKey($safeName)) { "$($f.Title) (new)" }
+        elseif ($have[$safeName] -ne $f.Size)  { "$($f.Title) ($($have[$safeName]) -> $($f.Size) bytes)" }
+    })
+    Write-Host "Existing $monthlyZipName has $($have.Count) file(s); $($toCapture.Count) new or changed on CIRCABC"
 }
 
 # No copy to compare against, but the release already lists the asset. That happens when the
-# current month's folder is not in CIRCABC yet and we fell back to the previous month's — a
-# finished month, so there is nothing to gain by rebuilding it. Falling through would download
-# ~50 MB on every run for a zip nobody would upload.
-if ($missingFromZip.Count -gt 0 -and -not $Force `
-    -and -not ($ExistingZip -and (Test-Path $ExistingZip)) `
-    -and $SkipFiles -contains $monthlyZipName) {
+# current month is not in CIRCABC yet and we fell back to an earlier one — a finished month, so
+# there is nothing to gain by rebuilding it. Falling through would download ~50 MB on every run
+# for a zip nobody would upload.
+if (-not $Force -and -not $haveCopy -and $SkipFiles -contains $monthlyZipName) {
     Write-Host "$monthlyZipName already in release and no copy to compare — skipping CIRCABC download."
-    $missingFromZip = @()
+    $toCapture = @()
 }
 
-if ($missingFromZip.Count -eq 0) {
+if ($toCapture.Count -eq 0) {
     Write-Host "$monthlyZipName is already complete against CIRCABC — skipping download."
     # Drop the comparison copy so the publish step has nothing to re-upload.
     if ($ExistingZip -and (Test-Path $ExistingZip)) { Remove-Item $ExistingZip -Force }
 } else {
-    Write-Host "Rebuilding $monthlyZipName — new since last capture: $($missingFromZip -join ', ')"
+    Write-Host "Rebuilding $monthlyZipName — new or changed since last capture: $($toCapture -join ', ')"
 
     $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) "eu-taric-$zipMonth"
     New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
